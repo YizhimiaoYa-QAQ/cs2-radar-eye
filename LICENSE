@@ -1,0 +1,42 @@
+cs2-radar-eye License 1.0（非商业 + 署名 + 相同方式共享）
+Copyright (c) 2026 YizhimiaoYa. All rights reserved except as expressly granted below.
+
+本许可中英文本同义；如有歧义，以中文为准。
+
+一、允许（免费）
+1. 个人学习、研究、自用：可以阅读、复制、修改、运行本项目及其衍生作品，无需付费。
+2. 非商业性分享：可以转载、分发原始或修改后的版本，但必须同时满足第二部分全部条件。
+
+二、条件（违反即自动终止授权）
+1. 署名与出处：任何形式的转载、再分发、公开演示、教程引用、视频或文章介绍，都必须在显著位置注明
+   ①原作者/项目名 ②原始仓库链接（不得只写镜像或二次分发地址）③本许可名称。
+2. 保留声明：不得删除、隐藏或修改本 LICENSE 文件、源码文件头部的版权与许可声明。
+3. 相同方式共享：修改后的版本再分发时，必须继续适用本许可（不得改为更宽松的许可）。
+4. 标明修改：修改版本必须说明「基于原项目修改」及修改内容概要。
+
+三、商业使用（需书面授权）
+1. 「商业使用」包括但不限于：用于经营活动、收费产品或服务、企业内部生产环境、以本项目为基础
+   提供付费托管/订阅/咨询/SaaS、随硬件或软件产品捆绑销售、用于广告或引流变现。
+2. 任何商业使用，无论是否修改、无论是否直接获利，都必须事先取得著作权人的书面授权并另行约定条款。
+   未经书面授权的一切商业使用均属侵权，授权自动无效。
+3. 授权申请通过仓库 Issue 或作者公开联系方式提出；未获书面答复前不得先行使用。
+
+四、免责
+本项目按「现状」提供，不附带任何明示或默示担保。作者不对使用本项目的任何后果负责，包括但不限于
+账号处罚、数据丢失、设备损坏。使用者自行承担全部风险，并须自行遵守游戏服务条款与当地法律。
+
+五、终止
+违反本许可任一条款，授权立即自动终止；被许可人须立即停止使用并删除全部副本与衍生作品。
+
+---
+
+English summary (for reference only; the Chinese text above prevails)
+
+Free for personal, non-commercial use, modification and study. Redistribution of any
+original or modified version is allowed only if you (1) credit the author and link the
+original repository in a prominent place, (2) keep this LICENSE and all copyright notices
+intact, (3) license derivatives under this same license, and (4) state that changes were made.
+Any commercial use — including paid products or services, internal production use,
+hosted/SaaS offerings, bundling, or monetised content — requires prior written permission
+from the copyright holder. No warranty of any kind. Violation terminates the license
+automatically.
