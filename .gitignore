@@ -10,6 +10,10 @@ config.json
 *.png
 *.jsonl
 
+# 回归测试用的实拍小图要进 git
+!tests/fixtures/
+!tests/fixtures/*.png
+
 # 本地运行产物 / 任务书
 .dsh-*.log
 .task-*.txt

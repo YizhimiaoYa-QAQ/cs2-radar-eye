@@ -49,48 +49,61 @@ from capture_probe import (
 DEFAULT_CONFIG_PATH = "config.json"
 DEFAULT_CALIB_IMAGE = "calib/region_preview.png"
 
-# 默认值说明：
-# - region 沿用 M1 的 1080p/左上角假设；实际雷达位置和大小用 --calibrate 对。
-# - 红点取“高饱和 + 较亮”的双区间红（HSV 色相 0-12 / 168-179）。
-#   S>=160、V>=140 是为了排除暗红壁纸和粉色图标边缘；真红点通常是 S/V 接近 255。
-# - 面积下限 6 px 来自 SPEC；上限 600 px 用来滤掉大片红色 HUD/贴图。
-# - max_aspect_ratio 过滤细长红线/文字边缘（红点外接框接近正方形）。
-# - 形态学默认关闭，避免把 2~3 px 的小点开没了；有噪点再调大。
+# 默认值说明（2026-11 用 captures/rt 的 10 帧实拍调过）：
+# - region 是本机 2560x1440、默认 HUD 实测值（左上角圆形雷达 376x364）；
+#   换分辨率/HUD 缩放后用 --calibrate 重对。
+# - 红点取“正红 + 高饱和 + 高亮”的双区间红（HSV 色相 0-8 / 168-179）。
+#   实测真红点 RGB≈(246,14,12)：H≈0、S≈245、V≈252；橙色队友图标 H≈13-14，
+#   地图棕色边缘 H≈9-11 且 S≈120-160、V≈130-180，收紧 H/S/V 后先去掉大部分。
+# - 连通域再过滤面积、外接框长宽比、圆度（面积/外接框面积）和平均 HSV：
+#   真红点是 15x15 左右的菱形，面积 77-214、fill≈0.53-0.60、mean S/V>=243；
+#   橙色图标只剩一圈 H=8 的锯齿，面积≈27、fill≈0.14；大块红 HUD fill≈1。
+# - 面积下限 60 px 是为了保留被烟雾遮掉一半的红点（实测 77-80 px）；
+#   上限 400 px 允许两颗红点贴在一起，同时挡掉大块红色贴图。
+# - 形态学默认关闭，避免把已经缩到 77 px 的遮挡红点开没；有噪点再调大。
 DEFAULT_CONFIG: dict[str, Any] = {
     "_help": [
         "region: 雷达区域，像素坐标 x,y,w,h，相对主屏左上角。",
-        "backend: auto=先 mss（只抓 ROI、CPU 低），首帧全黑自动改 DXGI→dxcam；也可强制 dxgi/dxcam/mss。",
+        "backend: auto=前台窗口铺满显示器时先用 DXGI（独占全屏下 mss 会读到旧桌面），否则 mss；首帧全黑仍会回退。",
         "fps: 实时采集目标帧率。",
         "hsv_ranges: OpenCV HSV 区间列表；H 0-179、S/V 0-255。可加第三段适配色盲模式。",
         "min_area/max_area: 连通域面积（像素）上下限，闭区间。",
         "max_aspect_ratio: 外接框长边/短边上限，用来滤掉细长红线；0=不限制。",
+        "min_fill_ratio/max_fill_ratio: 圆度=面积/外接框面积；菱形≈0.5、圆≈0.785、实心方≈1。",
+        "min_mean_saturation/min_mean_value: 连通域像素平均 S/V 下限；滤暗棕边和半透明图标。",
+        "max_mean_hue_distance: 连通域像素平均“离红色轴的色相距离”，0=正红、90=青；滤橙色。",
         "morph_open/morph_close: 形态学核大小；0=关闭，常用 3。",
         "preview_margin: --calibrate 时在 ROI 外多抓多少像素的上下文。",
     ],
-    "region": {"x": 0, "y": 0, "w": 360, "h": 360},
+    "region": {"x": 0, "y": 0, "w": 376, "h": 364},
     "backend": "auto",
     "fps": 20.0,
     "hsv_ranges": [
         {
             "h_min": 0,
-            "h_max": 12,
-            "s_min": 160,
+            "h_max": 8,
+            "s_min": 190,
             "s_max": 255,
-            "v_min": 140,
+            "v_min": 180,
             "v_max": 255,
         },
         {
             "h_min": 168,
             "h_max": 179,
-            "s_min": 160,
+            "s_min": 190,
             "s_max": 255,
-            "v_min": 140,
+            "v_min": 180,
             "v_max": 255,
         },
     ],
-    "min_area": 6,
-    "max_area": 600,
-    "max_aspect_ratio": 3.0,
+    "min_area": 60,
+    "max_area": 400,
+    "max_aspect_ratio": 2.0,
+    "min_fill_ratio": 0.40,
+    "max_fill_ratio": 0.85,
+    "min_mean_saturation": 220,
+    "min_mean_value": 220,
+    "max_mean_hue_distance": 6.0,
     "morph_open": 0,
     "morph_close": 0,
     "preview_margin": 160,
@@ -112,6 +125,9 @@ class Dot:
     area: int
     mean_rgb: tuple[int, int, int]
     bbox: tuple[int, int, int, int]
+    mean_hsv: tuple[int, int, int] = (0, 0, 0)
+    fill_ratio: float = 0.0
+    hue_distance: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +265,34 @@ def normalize_config(raw: dict) -> dict[str, Any]:
     if max_aspect_ratio < 0:
         raise ConfigError("max_aspect_ratio 不能为负；0 表示不限制")
 
+    min_fill_ratio = _as_float(merged.get("min_fill_ratio"), "min_fill_ratio")
+    max_fill_ratio = _as_float(merged.get("max_fill_ratio"), "max_fill_ratio")
+    if not 0.0 <= min_fill_ratio <= max_fill_ratio <= 1.0:
+        raise ConfigError(
+            "圆度必须在 0-1 且 min_fill_ratio <= max_fill_ratio，实际 "
+            f"{min_fill_ratio}..{max_fill_ratio}"
+        )
+
+    min_mean_saturation = _as_float(
+        merged.get("min_mean_saturation"), "min_mean_saturation"
+    )
+    min_mean_value = _as_float(merged.get("min_mean_value"), "min_mean_value")
+    for name, value in (
+        ("min_mean_saturation", min_mean_saturation),
+        ("min_mean_value", min_mean_value),
+    ):
+        if not 0.0 <= value <= 255.0:
+            raise ConfigError(f"{name} 必须在 0-255，实际 {value}")
+
+    max_mean_hue_distance = _as_float(
+        merged.get("max_mean_hue_distance"), "max_mean_hue_distance"
+    )
+    if not 0.0 <= max_mean_hue_distance <= 90.0:
+        raise ConfigError(
+            "max_mean_hue_distance 必须在 0-90（OpenCV H 的一圈是 180，"
+            f"离红色轴最远 90），实际 {max_mean_hue_distance}"
+        )
+
     morph_open = _as_int(merged.get("morph_open"), "morph_open")
     morph_close = _as_int(merged.get("morph_close"), "morph_close")
     if morph_open < 0 or morph_close < 0:
@@ -269,6 +313,11 @@ def normalize_config(raw: dict) -> dict[str, Any]:
         "min_area": min_area,
         "max_area": max_area,
         "max_aspect_ratio": max_aspect_ratio,
+        "min_fill_ratio": min_fill_ratio,
+        "max_fill_ratio": max_fill_ratio,
+        "min_mean_saturation": min_mean_saturation,
+        "min_mean_value": min_mean_value,
+        "max_mean_hue_distance": max_mean_hue_distance,
         "morph_open": morph_open,
         "morph_close": morph_close,
         "preview_margin": preview_margin,
@@ -340,6 +389,11 @@ def detect_red_dots(
     min_area = config["min_area"]
     max_area = config["max_area"]
     max_aspect = float(config["max_aspect_ratio"])
+    min_fill = float(config["min_fill_ratio"])
+    max_fill = float(config["max_fill_ratio"])
+    min_mean_s = float(config["min_mean_saturation"])
+    min_mean_v = float(config["min_mean_value"])
+    max_hue_distance = float(config["max_mean_hue_distance"])
     for idx in range(1, count):
         area = int(stats[idx, cv2.CC_STAT_AREA])
         if area < min_area or area > max_area:
@@ -349,6 +403,13 @@ def detect_red_dots(
         by = int(stats[idx, cv2.CC_STAT_TOP])
         bw = int(stats[idx, cv2.CC_STAT_WIDTH])
         bh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+
+        # 圆度（fill ratio）：面积 / 外接框面积。
+        # 真红点菱形≈0.5-0.6；细线/文字边缘很低；实心方块≈1。
+        fill_ratio = area / float(max(1, bw * bh))
+        if fill_ratio < min_fill or fill_ratio > max_fill:
+            continue
+
         if max_aspect > 0:
             long_side, short_side = max(bw, bh), max(1, min(bw, bh))
             if long_side / short_side > max_aspect:
@@ -356,11 +417,38 @@ def detect_red_dots(
         # 只在 bbox 内取均值，避免为每个连通域分配整幅布尔 mask。
         local_labels = labels[by : by + bh, bx : bx + bw]
         local_rgb = rgb[by : by + bh, bx : bx + bw]
-        pixels = local_rgb[local_labels == idx]
+        local_hsv = hsv[by : by + bh, bx : bx + bw]
+        selected = local_labels == idx
+        pixels = local_rgb[selected]
+        hsv_pixels = local_hsv[selected]
         if pixels.size:
             mean_rgb = tuple(int(round(v)) for v in pixels.mean(axis=0))
+            mean_s = float(hsv_pixels[:, 1].mean())
+            mean_v = float(hsv_pixels[:, 2].mean())
+            hues = hsv_pixels[:, 0].astype(np.float32)
+            # OpenCV H 一圈是 180（0 和 179 都在红色附近）。每个像素到红色轴
+            # 的距离为 min(H, 180-H)：正红=0，橙色≈13，青色=90。
+            hue_distance = float(np.minimum(hues, 180.0 - hues).mean())
+            # 圆周平均只用于展示，避免 H=179 和 H=1 直接平均成 90。
+            angles = hues * (math.pi / 90.0)
+            mean_hue = (
+                math.degrees(math.atan2(float(np.sin(angles).mean()), float(np.cos(angles).mean())))
+                * 0.5
+            ) % 180.0
+            mean_hsv = (int(round(mean_hue)), int(round(mean_s)), int(round(mean_v)))
         else:  # 理论上不会发生
             mean_rgb = (0, 0, 0)
+            mean_s = mean_v = 0.0
+            hue_distance = 180.0
+            mean_hsv = (0, 0, 0)
+
+        # 连通域本身的平均 HSV：橙队友 S/V 很高但 H 偏橙，棕边 S/V 都低。
+        if (
+            mean_s < min_mean_s
+            or mean_v < min_mean_v
+            or hue_distance > max_hue_distance
+        ):
+            continue
 
         cx, cy = centroids[idx]
         dots.append(
@@ -370,6 +458,9 @@ def detect_red_dots(
                 area=area,
                 mean_rgb=mean_rgb,  # type: ignore[arg-type]
                 bbox=(bx, by, bw, bh),
+                mean_hsv=mean_hsv,
+                fill_ratio=fill_ratio,
+                hue_distance=hue_distance,
             )
         )
 
@@ -379,9 +470,12 @@ def detect_red_dots(
 
 def format_dot(index: int, dot: Dot) -> str:
     r, g, b = dot.mean_rgb
+    h, s, v = dot.mean_hsv
     return (
         f"#{index} 质心=({dot.x:.1f},{dot.y:.1f}) "
-        f"面积={dot.area}px 平均RGB=({r},{g},{b})"
+        f"面积={dot.area}px 平均RGB=({r},{g},{b}) "
+        f"平均HSV=({h},{s},{v}) 离红轴={dot.hue_distance:.1f} "
+        f"圆度={dot.fill_ratio:.2f}"
     )
 
 
@@ -405,6 +499,139 @@ def annotate(rgb: np.ndarray, dots: list[Dot]) -> np.ndarray:
             cv2.LINE_AA,
         )
     return image
+
+
+# ---------------------------------------------------------------------------
+# 自检：把每个检出点裁成小图拼成一张 PNG
+# ---------------------------------------------------------------------------
+
+CROP_SIDE = 16  # 常规裁 16x16；点更大时自动放大到能包住 bbox
+CROP_SCALE = 4  # 16x16 -> 64x64，像素边界保持清晰
+CROP_MAX_TILES = 240  # 实时跑 10 秒可能上千个点，拼图只留前 240 个
+
+
+@dataclass
+class CropTile:
+    tag: str
+    index: int
+    dot: Dot
+    image: np.ndarray  # 已放大到 64x64 的 RGB 小图
+
+
+class CropCollector:
+    """收集检出点的小图，结束时拼成一张带标签的 PNG，便于肉眼核对。"""
+
+    def __init__(self, max_tiles: int = CROP_MAX_TILES):
+        self.max_tiles = max(1, int(max_tiles))
+        self.tiles: list[CropTile] = []
+        self.skipped = 0
+
+    def add(self, rgb: np.ndarray, dots: list[Dot], tag: str) -> None:
+        if not dots:
+            return
+        height, width = rgb.shape[:2]
+        for index, dot in enumerate(dots, start=1):
+            if len(self.tiles) >= self.max_tiles:
+                self.skipped += 1
+                continue
+            bx, by, bw, bh = dot.bbox
+            side = max(CROP_SIDE, max(bw, bh) + 4)
+            side = min(side, width, height)
+            if side <= 0:
+                self.skipped += 1
+                continue
+            half = side // 2
+            cx = int(round(dot.x))
+            cy = int(round(dot.y))
+            x0 = min(max(0, cx - half), width - side)
+            y0 = min(max(0, cy - half), height - side)
+            crop = rgb[y0 : y0 + side, x0 : x0 + side]
+            resized = cv2.resize(
+                crop, (CROP_SIDE * CROP_SCALE, CROP_SIDE * CROP_SCALE),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            # 把连通域 bbox 按比例画到小图上：绿框里应当是一颗红点。
+            scale = (CROP_SIDE * CROP_SCALE) / float(side)
+            x1 = int(round((bx - x0) * scale))
+            y1 = int(round((by - y0) * scale))
+            x2 = int(round((bx + bw - x0) * scale)) - 1
+            y2 = int(round((by + bh - y0) * scale)) - 1
+            cv2.rectangle(resized, (x1, y1), (x2, y2), (0, 255, 0), 1)
+            self.tiles.append(CropTile(tag=tag, index=index, dot=dot, image=resized))
+
+    def write(self, directory: str | Path) -> Path | None:
+        """把收集到的小图拼成 <directory>/crops.png。没有点则返回 None。"""
+        if not self.tiles:
+            return None
+        out_dir = Path(directory).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        crop_px = CROP_SIDE * CROP_SCALE
+        tile_w, tile_h = 170, 104
+        gap = 4
+        columns = 8
+        rows = (len(self.tiles) + columns - 1) // columns
+        header_h = 26
+        canvas = np.zeros(
+            (header_h + rows * tile_h + gap, columns * tile_w + gap, 3), dtype=np.uint8
+        )
+        header = f"M2 detection crops: {len(self.tiles)}"
+        if self.skipped:
+            header += f" (truncated {self.skipped})"
+        cv2.putText(
+            canvas, header, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+            (230, 230, 230), 1, cv2.LINE_AA,
+        )
+        for slot, tile in enumerate(self.tiles):
+            row, column = divmod(slot, columns)
+            left = gap + column * tile_w
+            top = header_h + row * tile_h
+            cv2.rectangle(
+                canvas, (left, top), (left + tile_w - 2, top + tile_h - 2),
+                (55, 55, 55), 1,
+            )
+            canvas[top + 4 : top + 4 + crop_px, left + 4 : left + 4 + crop_px] = tile.image
+            dot = tile.dot
+            h, s, v = dot.mean_hsv
+            lines = (
+                f"{tile.tag} #{tile.index}",
+                f"({dot.x:.0f},{dot.y:.0f}) a={dot.area}",
+                f"H{h} S{s} V{v} d={dot.hue_distance:.1f}",
+                f"fill={dot.fill_ratio:.2f} rgb={dot.mean_rgb[0]},{dot.mean_rgb[1]},{dot.mean_rgb[2]}",
+            )
+            for line_index, line in enumerate(lines):
+                cv2.putText(
+                    canvas,
+                    line,
+                    (left + crop_px + 8, top + 18 + line_index * 18),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.32,
+                    (215, 215, 215),
+                    1,
+                    cv2.LINE_AA,
+                )
+        out_path = out_dir / "crops.png"
+        if not cv2.imwrite(str(out_path), cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)):
+            raise DetectError(f"写小图拼图失败：{out_path}")
+        return out_path
+
+
+def write_crop_dump(collector: CropCollector, directory: str | Path) -> bool:
+    """写小图拼图并打印结果；成功返回 True（没有点也算成功，只是不写文件）。"""
+    try:
+        crops_path = collector.write(directory)
+    except (OSError, DetectError) as exc:
+        print(f"写小图失败：{_describe_exc(exc)}")
+        return False
+    if crops_path is None:
+        print(f"小图拼图: {Path(directory).expanduser().resolve()}（没有检出点，未生成）")
+    else:
+        extra = f"，截断 {collector.skipped} 个" if collector.skipped else ""
+        print(
+            f"小图拼图: {crops_path.resolve()}"
+            f"（{len(collector.tiles)} 个{extra}）"
+        )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -440,11 +667,23 @@ def run_offline(args: argparse.Namespace, config: dict[str, Any]) -> int:
     )
     print(f"面积: {config['min_area']}..{config['max_area']} px")
     print(f"长宽比上限: {config['max_aspect_ratio']:g}（0=不限）")
+    print(
+        f"圆度: {config['min_fill_ratio']:.2f}..{config['max_fill_ratio']:.2f}，"
+        f"连通域平均 S>={config['min_mean_saturation']:g} "
+        f"V>={config['min_mean_value']:g} "
+        f"离红轴<={config['max_mean_hue_distance']:g}"
+    )
     print(f"检出: {len(dots)} 个红点（耗时 {elapsed_ms:.2f} ms）")
     for index, dot in enumerate(dots, start=1):
         print(f"  {format_dot(index, dot)}")
     if not dots:
         print("  （没有命中；调低 hsv_ranges 的 s_min/v_min，或改 region/面积上下限）")
+
+    if args.dump_crops:
+        collector = CropCollector()
+        collector.add(rgb, dots, tag=path.stem)
+        if not write_crop_dump(collector, args.dump_crops):
+            return 1
 
     if args.save_annotated:
         out_path = Path(args.save_annotated).expanduser()
@@ -461,42 +700,194 @@ def run_offline(args: argparse.Namespace, config: dict[str, Any]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def select_live_backend(region: tuple[int, int, int, int], preferred: str):
-    """M2 的 auto：先 mss（只抓 ROI、CPU 低），首帧全黑再回退 DXGI/dxcam。
+@dataclass
+class ForegroundInfo:
+    hwnd: int
+    title: str
+    window_rect: tuple[int, int, int, int]  # left, top, right, bottom
+    monitor_rect: tuple[int, int, int, int]
+    covers_monitor: bool
 
-    SPEC 的抓屏顺序仍是 DXGI 优先（capture_probe 用那个）；但 M2 有
-    “只在雷达区域处理 + 单核 <10%”的硬约束，mss 在这台机器上实测更合适。
-    独占全屏时 mss 会黑屏，这里自动回退，不至于一启动就没数据。
+
+def _rect_covers_monitor(
+    window_rect: tuple[int, int, int, int],
+    monitor_rect: tuple[int, int, int, int],
+    tolerance: int = 2,
+) -> bool:
+    """窗口矩形是否盖住整个显示器（独占全屏/无边框全屏都算）。
+
+    单独拆成纯函数，方便不接 Windows API 也能写回归测试。
+    """
+    wl, wt, wr, wb = window_rect
+    ml, mt, mr, mb = monitor_rect
+    return (
+        wl <= ml + tolerance
+        and wt <= mt + tolerance
+        and wr >= mr - tolerance
+        and wb >= mb - tolerance
+    )
+
+
+def get_foreground_window_info() -> ForegroundInfo | None:
+    """前台窗口 + 所在显示器矩形；拿不到返回 None（非 Windows 也返回 None）。
+
+    只用 user32 的只读查询：GetForegroundWindow / GetWindowRect /
+    MonitorFromWindow / GetMonitorInfoW，不注入、不 hook。
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        # 物理像素坐标：避免 125%/150% 缩放下窗口矩形和屏幕矩形对不上。
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+        hwnd = int(user32.GetForegroundWindow())
+        if not hwnd:
+            return None
+
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+
+        title_length = int(user32.GetWindowTextLengthW(hwnd))
+        title_buffer = ctypes.create_unicode_buffer(max(1, title_length + 1))
+        user32.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
+        title = title_buffer.value
+
+        # MONITOR_DEFAULTTONEAREST = 2
+        hmonitor = int(user32.MonitorFromWindow(hwnd, 2))
+        if not hmonitor:
+            return None
+        monitor_info = MONITORINFO()
+        monitor_info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmonitor, ctypes.byref(monitor_info)):
+            return None
+
+        window_rect = (
+            int(rect.left),
+            int(rect.top),
+            int(rect.right),
+            int(rect.bottom),
+        )
+        monitor_rect = (
+            int(monitor_info.rcMonitor.left),
+            int(monitor_info.rcMonitor.top),
+            int(monitor_info.rcMonitor.right),
+            int(monitor_info.rcMonitor.bottom),
+        )
+        return ForegroundInfo(
+            hwnd=hwnd,
+            title=title,
+            window_rect=window_rect,
+            monitor_rect=monitor_rect,
+            covers_monitor=_rect_covers_monitor(window_rect, monitor_rect),
+        )
+    except Exception:
+        return None
+
+
+def _first_available_backend(
+    region: tuple[int, int, int, int],
+    keys: tuple[str, ...],
+    failures: list[tuple[str, str]],
+):
+    for key in keys:
+        backend, more_failures = select_backend(region, preferred=key)
+        failures.extend(more_failures)
+        if backend is not None:
+            return backend
+    return None
+
+
+def _mss_frame_reason(backend) -> str | None:
+    """mss 第一帧是否明显不可用（空帧/全黑）。返回原因或 None。"""
+    try:
+        frame = backend.grab(timeout_s=1.0)
+    except Exception as exc:
+        return _describe_exc(exc)
+    if frame is None:
+        return "首帧为空"
+    if float(frame.mean()) < 2.0:
+        return f"首帧全黑（mean={float(frame.mean()):.2f}，独占全屏？）"
+    return None
+
+
+def select_live_backend(region: tuple[int, int, int, int], preferred: str):
+    """选择采集后端。auto 的判断逻辑：
+
+    1. 查前台窗口矩形是否覆盖所在显示器（GetForegroundWindow + GetMonitorInfo）。
+    2. 覆盖 -> 这是独占全屏/无边框全屏，mss(GDI) 在独占全屏下会读到“旧桌面”，
+       所以先用 DXGI（windows-capture），再 dxcam。
+    3. 不覆盖 -> 普通窗口化，mss 只抓 ROI、CPU 最低，优先 mss。
+       首帧仍会检查全黑；全黑再回退 DXGI/dxcam。
+    4. 前台信息拿不到 -> 保守按“可能是独占全屏”处理，先 DXGI，避免抓到旧桌面。
+
+    注意：这里必须用“窗口是否铺满显示器”而不是“首帧是否全黑”。实测
+    独占全屏下 mss 返回的是桌面旧画面，不是黑屏，全黑判断不会触发。
     """
     if preferred != "auto":
         return select_backend(region, preferred=preferred)
 
     failures: list[tuple[str, str]] = []
-    backend, mss_failures = select_backend(region, preferred="mss")
-    failures.extend(mss_failures)
-    if backend is not None:
-        reason = None
-        try:
-            frame = backend.grab(timeout_s=1.0)
-        except Exception as exc:
-            reason = _describe_exc(exc)
+    info = get_foreground_window_info()
+    if info is None:
+        print("auto: 拿不到前台窗口信息，保守先试 DXGI（避免独占全屏下 mss 抓到旧桌面）")
+        fullscreen = True
+    else:
+        fullscreen = info.covers_monitor
+        wl, wt, wr, wb = info.window_rect
+        ml, mt, mr, mb = info.monitor_rect
+        title = info.title or "(无标题)"
+        if fullscreen:
+            print(
+                "auto: 前台窗口覆盖整个显示器 "
+                f"('{title}' {wr - wl}x{wb - wt}，显示器 {mr - ml}x{mb - mt})，"
+                "优先 DXGI（独占全屏下 mss 可能读到旧桌面）"
+            )
         else:
-            if frame is None:
-                reason = "首帧为空"
-            elif float(frame.mean()) < 2.0:
-                reason = f"首帧全黑（mean={float(frame.mean()):.2f}，独占全屏？）"
+            print(
+                "auto: 前台窗口没有铺满显示器 "
+                f"('{title}' {wr - wl}x{wb - wt}，显示器 {mr - ml}x{mb - mt})，"
+                "优先 mss（只抓 ROI）"
+            )
+
+    if fullscreen:
+        backend = _first_available_backend(region, ("dxgi", "dxcam"), failures)
+        if backend is not None:
+            return backend, failures
+        print("auto: DXGI/dxcam 都不可用，回退 mss；独占全屏下可能抓到旧桌面")
+        backend = _first_available_backend(region, ("mss",), failures)
+        return backend, failures
+
+    backend = _first_available_backend(region, ("mss",), failures)
+    if backend is not None:
+        reason = _mss_frame_reason(backend)
         if reason is None:
             return backend, failures
         print(f"mss 不可用：{reason}，自动改 DXGI/dxcam")
         failures.append((backend.label, reason))
         backend.close()
 
-    for key in ("dxgi", "dxcam"):
-        backend, more_failures = select_backend(region, preferred=key)
-        failures.extend(more_failures)
-        if backend is not None:
-            return backend, failures
-    return None, failures
+    backend = _first_available_backend(region, ("dxgi", "dxcam"), failures)
+    return backend, failures
 
 
 def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
@@ -513,7 +904,7 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
         print("采集后端都不可用：")
         for label, reason in failures:
             print(f"  - {label}: {reason}")
-        print("提示：CS2 建议无边框窗口化；独占全屏时 mss 可能黑屏。")
+        print("提示：CS2 建议无边框窗口化；独占全屏时 mss 可能抓到旧桌面，请用 DXGI。")
         return 2
 
     print(f"实际使用后端: {backend.label}")
@@ -523,6 +914,9 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
         f"{[(r['h_min'], r['h_max'], r['s_min'], r['s_max'], r['v_min'], r['v_max']) for r in config['hsv_ranges']]}"
         f"，面积 {config['min_area']}..{config['max_area']} px"
         f"，长宽比 <= {config['max_aspect_ratio']:g}"
+        f"，圆度 {config['min_fill_ratio']:.2f}..{config['max_fill_ratio']:.2f}"
+        f"，平均 S/V >= {config['min_mean_saturation']:g}/{config['min_mean_value']:g}"
+        f"，离红轴 <= {config['max_mean_hue_distance']:g}"
     )
     print()
 
@@ -540,6 +934,7 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
     detect_ms: list[float] = []
     total_ms: list[float] = []
     counts: list[int] = []
+    crop_collector = CropCollector() if args.dump_crops else None
 
     try:
         while True:
@@ -567,6 +962,8 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
                 total_dots += len(dots)
                 if dots:
                     frames_with_dots += 1
+                    if crop_collector is not None:
+                        crop_collector.add(frame, dots, tag=f"{t1 - start:.2f}s")
                 if float(frame.mean()) < 2.0:
                     black_frames += 1
                 counts.append(len(dots))
@@ -576,7 +973,8 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
 
                 if dots:
                     detail = "; ".join(
-                        f"({d.x:.1f},{d.y:.1f}) 面积={d.area} RGB={d.mean_rgb}"
+                        f"({d.x:.1f},{d.y:.1f}) 面积={d.area} "
+                        f"RGB={d.mean_rgb} HSV={d.mean_hsv} fill={d.fill_ratio:.2f}"
                         for d in dots
                     )
                     print(f"[{t1 - start:7.3f}s] 检出 {len(dots)} 个: {detail}")
@@ -591,6 +989,8 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
     except KeyboardInterrupt:
         print("\n已中断。")
         backend.close()
+        if crop_collector is not None:
+            write_crop_dump(crop_collector, args.dump_crops)
         return 130
     except DetectError as exc:
         backend.close()
@@ -602,6 +1002,8 @@ def run_live(args: argparse.Namespace, config: dict[str, Any]) -> int:
         return 1
 
     backend.close()
+    if crop_collector is not None:
+        write_crop_dump(crop_collector, args.dump_crops)
     elapsed = time.perf_counter() - start
     cpu_seconds = time.process_time() - cpu_start
 
@@ -793,7 +1195,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=("auto", "dxgi", "dxcam", "mss"),
         default=None,
-        help="覆盖 config.json 的采集后端；auto 先 mss，首帧全黑再 DXGI→dxcam",
+        help="覆盖 config.json 的采集后端；auto=前台铺满显示器时先 DXGI，否则 mss",
     )
     parser.add_argument(
         "--seconds",
@@ -838,6 +1240,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--save-annotated",
         metavar="PNG",
         help="离线模式把检出框画到这张图",
+    )
+    parser.add_argument(
+        "--dump-crops",
+        metavar="DIR",
+        help="把每个检出点裁成 16x16 放大 4 倍的小图，拼成 DIR/crops.png 供肉眼核对",
     )
     return parser
 

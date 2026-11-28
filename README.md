@@ -2,12 +2,37 @@
 
 读 CS2 左上角小地图，把敌人红点的出现位置按时间写成日志。纯图像识别，不用 AI 模型，不注入游戏、不读内存、不模拟输入——只是看屏幕。
 
-**状态**：M1（抓图）和 M2（红点检测）已跑通；M3 标定/坐标转换还没做。
+**状态**：M1（抓图）和 M2（红点检测）已跑通，真机实测每帧 7 个敌人红点全部命中、0 误检；M3 地图坐标/地名/轨迹还没做。
+
+## 现支持的地图
+
+| 地图 | 状态 | 说明 |
+|---|---|---|
+| de_mirage | ✅ 已实测 | 2560×1440 主屏、默认 HUD 缩放、非 HDR、暗色雷达主题；`region = 0,0,376,364` 正好套住左上角雷达 |
+
+其它地图、其它分辨率、HDR、色盲模式、改过 HUD 缩放的情况**都没有验证过**，换环境要先跑 `detect.py --calibrate` 对雷达区域，再看 `--dump-crops` 的小图确认阈值。
+
+## 安装与使用（三步）
+
+```powershell
+# 1) 装依赖（Python 3.11+）
+git clone https://github.com/YizhimiaoYa-QAQ/cs2-radar-eye.git
+cd cs2-radar-eye
+python -m pip install -r requirements.txt
+
+# 2) 进游戏后标定雷达区域，确认 calib/region_preview.png 的绿框套住了雷达
+python detect.py --calibrate
+
+# 3) 实时检测（独占全屏会自动走 DXGI，无边框窗口化走 mss）
+python detect.py --seconds 10 --dump-crops out/live_crops
+```
+
+`out/live_crops/crops.png` 是每个检出点裁出来的小图拼图，肉眼核一遍就知道框住的是不是真红点。
 
 ## 它做什么
 
 - 实时截取雷达区域（≥15 fps），逐帧挑出敌方红点
-- 每个红点输出像素质心、面积、平均 RGB
+- 每个红点输出像素质心、面积、平均 RGB/HSV、圆度
 - 后续里程碑再做地图坐标、地名、轨迹去重、JSONL 日志
 
 ## 它不做什么
@@ -24,7 +49,7 @@ Python 3.11+（当前验证环境是 3.15），numpy；M2 检测需要 opencv-py
 python -m pip install -r requirements.txt
 ```
 
-抓屏后端三选一即可。M1 的 `capture_probe.py` 按 SPEC 顺序 windows-capture(DXGI) → dxcam → mss 尝试；mss 需要 CS2 用**无边框窗口化**，独占全屏时 GDI 可能黑屏。
+抓屏后端三选一即可。M1 的 `capture_probe.py` 按 SPEC 顺序 windows-capture(DXGI) → dxcam → mss 尝试；mss 需要 CS2 用**无边框窗口化**，独占全屏下 GDI 可能抓到旧桌面而不是黑屏。M2 的 `auto` 会先看前台窗口是否铺满显示器，独占全屏时直接走 DXGI（见下）。
 
 ## M1：抓图怎么测
 
@@ -55,17 +80,32 @@ python capture_probe.py --region 0,0,360,360 --seconds 10 --fps 20 --out capture
 python detect.py --image captures/frame_0001.png --save-annotated out_annotated.png
 ```
 
-输入应当是雷达区域的裁图（`capture_probe.py` 存下来的就是）。输出每个红点的质心、面积、平均 RGB，可另存带框标注图。
+输入应当是雷达区域的裁图（`capture_probe.py` 存下来的就是）。输出每个红点的质心、面积、平均 RGB、平均 HSV、离红色轴的色相距离和圆度，可另存带框标注图。
+
+自检小图：把每个检出点裁 16x16、放大 4 倍，按标签拼成一张 PNG，方便肉眼核对“框住的到底是不是红点”：
+
+```powershell
+python detect.py --image captures/rt/frame_0006.png --dump-crops out/crops
+# 输出 out/crops/crops.png；每格带坐标、面积、HSV、圆度、RGB
+```
 
 ### 2) 实时跑
 
 ```powershell
 python detect.py --seconds 10
+python detect.py --seconds 10 --dump-crops out/live_crops
 ```
 
-每帧打印一行：时间、检出个数、每个点的坐标/面积/平均 RGB。结束打印实际 fps、抓取/检测耗时中位数、进程 CPU、全黑帧占比。
+每帧打印一行：时间、检出个数、每个点的坐标/面积/平均 RGB/HSV/圆度。结束打印实际 fps、抓取/检测耗时中位数、进程 CPU、全黑帧占比。实时模式的小图拼图默认只留前 240 个点（10 秒 @20fps 可能上千个），被截断的数量会打印出来。
 
-默认 `auto`：先试 mss（只抓 ROI、CPU 最低），如果 mss 首帧全黑（常见于独占全屏）会自动回退 DXGI → dxcam。也可以强制指定：
+默认 `auto` 的后端判断（重点：**不能靠“首帧全黑”判断独占全屏**，实测 mss 在独占全屏下返回的是旧桌面，不是黑屏）：
+
+1. 用 `GetForegroundWindow` + `GetWindowRect` + `MonitorFromWindow`/`GetMonitorInfoW` 取前台窗口和所在显示器矩形。
+2. 窗口矩形覆盖整个显示器 → 判为独占全屏/无边框全屏，先试 `windows-capture(DXGI)`，再 `dxcam`；都不可用才退回 mss，并提示可能抓到旧桌面。
+3. 没有铺满显示器 → 普通窗口化，先试 mss（只抓 ROI、CPU 最低）；首帧为空或全黑时再回退 DXGI/dxcam。
+4. 拿不到前台窗口信息 → 保守按“可能是独占全屏”处理，先 DXGI，避免抓到旧桌面。
+
+也可以强制指定：
 
 ```powershell
 python detect.py --seconds 10 --backend mss    # 无边框窗口化，CPU 最低
@@ -86,16 +126,35 @@ python detect.py --calibrate
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `region` | `0,0,360,360` | 雷达区域像素 `x,y,w,h`，相对主屏左上角 |
-| `backend` | `auto` | `auto`/`dxgi`/`dxcam`/`mss` |
+| `region` | `0,0,376,364` | 雷达区域像素 `x,y,w,h`，相对主屏左上角（本机 2560x1440 实测值） |
+| `backend` | `auto` | `auto`/`dxgi`/`dxcam`/`mss`；auto 逻辑见上 |
 | `fps` | `20` | 实时采集目标帧率 |
-| `hsv_ranges` | 两段红 | OpenCV HSV：H 0-179、S/V 0-255；默认 `0-12` 和 `168-179`，`S>=160`、`V>=140` |
-| `min_area` / `max_area` | `6` / `600` | 连通域面积上下限（像素，闭区间） |
-| `max_aspect_ratio` | `3.0` | 外接框长边/短边上限，滤掉细红线；`0` 不限 |
+| `hsv_ranges` | 两段红 | OpenCV HSV：H 0-179、S/V 0-255；默认 `0-8` 和 `168-179`，`S>=190`、`V>=180` |
+| `min_area` / `max_area` | `60` / `400` | 连通域面积上下限（像素，闭区间）；60 是为了保留被烟雾遮掉一半的红点 |
+| `max_aspect_ratio` | `2.0` | 外接框长边/短边上限，滤掉细红线/文字；`0` 不限 |
+| `min_fill_ratio` / `max_fill_ratio` | `0.40` / `0.85` | 圆度=面积/外接框面积；菱形≈0.5、圆≈0.785、实心方块≈1 |
+| `min_mean_saturation` / `min_mean_value` | `220` / `220` | 连通域像素平均 S/V 下限；滤暗棕边和半透明图标 |
+| `max_mean_hue_distance` | `6.0` | 连通域像素平均“离红色轴的色相距离”，0=正红、90=青；滤橙色队友/HUD |
 | `morph_open` / `morph_close` | `0` | 形态学核大小；`0` 关闭，常用 `3` |
 | `preview_margin` | `160` | `--calibrate` 在 ROI 外多抓多少像素 |
 
-调参建议：漏检先降 `s_min`/`v_min` 或加宽 `hsv_ranges`；误检先收紧 `s_min`/`v_min`、缩小 `max_area`；红点在 HDR 或色盲模式下颜色变了，就改 `hsv_ranges`（色盲黄色约 H 25-35，紫色约 H 130-150）。
+调参建议：漏检先看 `--dump-crops` 里的小图，再降 `s_min`/`v_min` 或放宽 `max_mean_hue_distance`；误检先收紧 `min_mean_saturation`/`min_mean_value`、缩小 `max_area`、收窄 `max_fill_ratio`。红点在 HDR 或色盲模式下颜色变了，就改 `hsv_ranges`（色盲黄色约 H 25-35，紫色约 H 130-150）。
+
+### 5) 实拍验证（`captures/rt`）
+
+10 张 376x364 实拍图（frame_0001..0010.png，5 组近似重复画面），每张有 **7 个真红点**：
+
+`(135,94)`、`(155,164)`（被烟雾遮掉一半，面积只剩 ~80）、`(204,222)`、`(99,270)`、`(114,273)`、`(253,283)`、`(176,322)`。
+
+同一批图里的误检来源：地图棕色边缘 RGB≈(143,62,29)、橙色队友图标 RGB≈(255,104,6)、橙色方块图标 RGB≈(217,99,54)、文字/HUD。参数演进与命中数：
+
+| 参数阶段 | 命中（10 帧合计） | 误检 |
+|---|---|---|
+| 旧默认（H≤12、S≥160、V≥140、面积 6-600） | 70/70 | 85（每帧 4-13） |
+| 只收紧像素阈值（H≤8、S≥190、V≥180） | 70/70 | 10（每帧 1，橙色方块图标的 H=8 边缘） |
+| + 面积 60..400 | 70/70 | 0 |
+| + 长宽比≤2.0、圆度 0.40..0.85 | 70/70 | 0 |
+| + 平均 S/V≥220、离红轴≤6（最终默认） | 70/70 | 0 |
 
 ## 测试
 
@@ -103,7 +162,7 @@ python detect.py --calibrate
 python -m unittest discover -s tests -v
 ```
 
-测试用合成雷达图，不抓屏、不联网。
+10 个测试：合成图测面积/长宽比/圆度/配置校验/全屏矩形判断/auto 后端分支/小图拼图；另外直接用实拍裁图 `tests/fixtures/rt_frame_0006_radar.png`（376x260，约 33 KB）回归 7 个真红点，并单独断言橙色队友、橙色方块图标、棕色边框三块裁图都检出 0 个。测试不抓屏、不联网。
 
 ## 运行（规划）
 
@@ -117,6 +176,10 @@ python main.py --config config.json
 
 **非商业 + 署名 + 相同方式共享。** 个人使用免费；转载、再分发、引用（教程、视频、文章、公开演示）必须在显著位置注明作者与**原始仓库链接**并保留本许可；任何商业使用（含企业内部生产环境、付费服务、托管/订阅、捆绑、变现内容）须事先取得书面授权。详见 [LICENSE](LICENSE)。
 
-## 免责
+## 免责（用之前请先读完）
 
-仅供学习研究。使用风险自负，请自行遵守游戏服务条款与当地法律。
+- 本项目**只读屏幕、不注入游戏、不读游戏内存、不模拟任何输入、不联网**，但它仍然是一个运行在游戏旁边的第三方程序。
+- **是否会被 VAC / 反作弊判定为违规，作者没有实测过，也无法保证。** 不要以为“只截图就一定安全”：反作弊条款的解释权和判定权在游戏与平台方，不在本项目。
+- 使用前请自行确认风险：**一旦账号被限制、封禁或产生其它后果，作者不承担任何责任**，也不提供申诉协助。
+- 只在你自己拥有/有权使用的账号与电脑上、按当地法律与游戏服务条款允许的范围内使用。
+- 项目按现状提供（AS IS），不附带任何明示或暗示的担保，包括可用性与特定用途适用性。
