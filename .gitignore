@@ -18,3 +18,7 @@ config.json
 .dsh-*.log
 .task-*.txt
 
+
+# 发布脚本临时文件
+.release.json
+
