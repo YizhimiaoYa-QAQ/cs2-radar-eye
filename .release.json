@@ -1,0 +1,8 @@
+{
+  "tag_name": "v0.2.0",
+  "target_commitish": "main",
+  "name": "v0.2.0 — M2 红点检测跑通（真机验证）",
+  "body": "## 这个版本能做什么\n\n读 CS2 左上角雷达，逐帧挑出敌方红点，输出像素质心 / 面积 / 平均 RGB / HSV / 圆度。纯图像处理：不注入游戏、不读内存、不模拟输入、不联网。\n\n真机实测：30 秒 592 帧、19.67 fps，每帧最多 2 个红点，**240 个检出小图逐一核对全部是真红点、0 误检**。\n\n## 现支持的地图\n\n| 地图 | 状态 |\n|---|---|\n| de_mirage | ✅ 已实测（2560×1440 主屏、默认 HUD 缩放、非 HDR、暗色雷达） |\n\n其它地图 / 分辨率 / HDR / 色盲模式 / 改过 HUD 缩放：**未验证**，换环境请先标定。\n\n## 安装与使用\n\n```powershell\ngit clone https://github.com/YizhimiaoYa-QAQ/cs2-radar-eye.git\ncd cs2-radar-eye\npython -m pip install -r requirements.txt\n\n# 进游戏后先标定，确认 calib/region_preview.png 的绿框套住雷达\npython detect.py --calibrate\n\n# 实时检测，顺便导出每个检出点的小图拼图\npython detect.py --seconds 10 --dump-crops out/live_crops\n```\n\n独占全屏会自动走 DXGI，无边框窗口化走 mss。\n\n## 本版改动\n\n- 后端选择改成看前台窗口是否铺满显示器，独占全屏优先 DXGI（原来的「首帧全黑」判断在独占全屏下不生效，mss 会抓到旧桌面）\n- 收紧检测：像素阈值 + 面积 60..400 + 长宽比 ≤2 + 圆度 0.40..0.85 + 连通域平均 S/V 与离红轴距离；实拍样本误检 85 → 0，真红点 70/70\n- 新增 `--dump-crops DIR`：每个检出点裁 16x16 放大 4 倍拼一张 png，方便肉眼核对\n- 新增实拍回归测试，共 10 个测试全过\n\n## 许可\n\n[GPL-3.0](https://github.com/YizhimiaoYa-QAQ/cs2-radar-eye/blob/main/LICENSE)。\n\n## 免责声明（请先读完再用）\n\n- 本项目只读屏幕、不注入游戏、不读内存、不模拟输入、不联网，但仍然是运行在游戏旁边的第三方程序。\n- **是否会被 VAC / 反作弊判定违规，作者没有实测过，也无法保证。** 反作弊条款的解释权在游戏与平台方。\n- 使用前请自行确认风险：**一旦账号被限制、封禁或产生其它后果，作者不承担任何责任**。\n- 项目按现状提供（AS IS），不附带任何担保。\n",
+  "draft": false,
+  "prerelease": false
+}
