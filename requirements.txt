@@ -1,0 +1,12 @@
+# 运行 M2 检测必需
+numpy>=2.0
+opencv-python>=4.8
+
+# 抓屏后端：至少装一个。推荐两个都装——
+# windows-capture 兼容独占全屏；mss 只抓 ROI、CPU 最低（需无边框窗口化）。
+# windows-capture 2.x 提供 DxgiDuplicationSession；旧版 1.x 不兼容。
+windows-capture>=2.0.1
+mss>=10.0.0
+
+# 备选（DXGI，代码里已支持；未安装会自动跳过）
+# dxcam>=0.3.0

@@ -4,6 +4,13 @@ __pycache__/
 venv/
 logs/
 calib/
+captures/
+.tmp_probe/
 config.json
 *.png
 *.jsonl
+
+# 本地运行产物 / 任务书
+.dsh-*.log
+.task-*.txt
+
